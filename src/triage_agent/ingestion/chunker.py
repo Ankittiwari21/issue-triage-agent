@@ -57,28 +57,57 @@ def fixed_chunker(
 
 
 def _split_markdown_sections(body: str) -> list[tuple[str, str]]:
-    """Split Markdown text into (section_header, section_body) pairs."""
-    matches = list(re.finditer(r"^(#{1,3}\s+.+)$", body, flags=re.MULTILINE))
-    if not matches:
-        return [("", body.strip())]
-
+    """Split Markdown text into (section_header, section_body) pairs, ignoring code fences."""
     sections: list[tuple[str, str]] = []
+    current_header = ""
+    current_lines: list[str] = []
+    in_code_block = False
 
-    # Keep any intro text before the first heading
-    intro = body[: matches[0].start()].strip()
-    if intro:
-        sections.append(("", intro))
+    for line in body.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code_block = not in_code_block
+            current_lines.append(line)
+            continue
 
-    for i, match in enumerate(matches):
-        header = match.group(1).lstrip("#").strip()
-        start = match.end()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
-        section_body = body[start:end].strip()
-        if section_body:
-            sections.append((header, section_body))
+        heading_match = None if in_code_block else re.match(r"^#{1,3}\s+(.+)$", line)
+        if heading_match:
+            section_text = "\n".join(current_lines).strip()
+            if section_text:
+                sections.append((current_header, section_text))
+            current_header = heading_match.group(1).strip()
+            current_lines = []
+        else:
+            current_lines.append(line)
 
-    return sections
+    tail_text = "\n".join(current_lines).strip()
+    if tail_text:
+        sections.append((current_header, tail_text))
 
+    return sections or [("", body.strip())]
+
+def _merge_small_sections(
+    sections: list[tuple[str, str]],
+    max_chars: int = 1000,
+    min_section_chars: int = 300,
+) -> list[tuple[str, str]]:
+    """Merge tiny adjacent sections (like GitHub issue template metadata) into fuller chunks."""
+    if not sections:
+        return []
+
+    merged: list[tuple[str, str]] = [sections[0]]
+    for header, body in sections[1:]:
+        prev_header, prev_body = merged[-1]
+        formatted_next = f"### {header}\n{body}" if header else body
+        combined = f"{prev_body}\n\n{formatted_next}"
+
+        if (len(prev_body) < min_section_chars or len(body) < min_section_chars) and len(
+            combined
+        ) <= max_chars:
+            merged[-1] = (prev_header or header, combined)
+        else:
+            merged.append((header, body))
+
+    return merged
 
 def _split_text_recursively(
     text: str,
@@ -150,7 +179,10 @@ def markdown_recursive_chunker(
     chunks: list[DocumentChunk] = []
     chunk_idx = 0
 
-    for section_header, section_body in _split_markdown_sections(doc.body):
+    raw_sections = _split_markdown_sections(doc.body)
+    sections = _merge_small_sections(raw_sections, max_chars=max_chars - 150)
+
+    for section_header, section_body in sections:
         prefix = f"[{doc.source_type.upper()}] {doc.title}"
         if section_header:
             prefix = f"{prefix} | Section: {section_header}"
